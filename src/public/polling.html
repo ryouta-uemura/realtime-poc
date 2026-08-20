@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Long Polling</title>
+    <style>
+        body { font-family: sans-serif; max-width: 600px; margin: 20px auto; padding: 0 10px; }
+        #chat-box { border: 1px solid #ccc; height: 300px; overflow-y: scroll; padding: 10px; margin-bottom: 10px; background: #f9f9f9; }
+        .msg { margin-bottom: 8px; }
+        .msg .user { font-weight: bold; color: #333; }
+        .msg .time { font-size: 0.8em; color: #999; margin-left: 8px; }
+        .status { color: orange; font-style: italic; font-size: 0.9em; }
+    </style>
+</head>
+<body>
+    <h2>PoC: long polling</h2>
+    <div id="chat-box"></div>
+
+    <div style="margin-bottom: 10px;">
+        <input type="text" id="username" placeholder="name" style="width: 20%;">
+        <input type="text" id="message" placeholder="message..." style="width: 60%;">
+        <button onclick="sendMessage()" >Submit</button>
+    </div>
+
+    <div id="status" class="status">Conncting...</div>
+
+    <script>
+        const chatBox = document.getElementById("chat-box");
+        const statusDiv = document.getElementById("status");
+
+        function appendMessage(msg) {
+            const div = document.createElement("div");
+            div.className = "msg";
+            const time = new Date(msg.timestamp).toLocaleTimeString();
+            div.innerHTML = `<span class="user">${msg.user}:</span> <span>${msg.text}</span> <span class="time">${time}</span>`;
+            chatBox.appendChild(div);
+            chatBox.scrollTop = chatBox.scrollHeight; // 最下部へ移動
+        }
+
+    // 🔥🔥🔥 核心 🔥🔥🔥
+    async function subscribe() {
+        statusDiv.textContent = "📡 サーバーの返答を待機中(long polling)";
+
+        try {
+            // ここがただのポーリングということになる
+            // つまり, クライアントはただリクエストを送って待つだけ
+            const res = await fetch("/api/subscribe");
+            const msg = await res.json();
+
+            if (msg.id !== "timeout") {
+                appendMessage(msg);
+            } else {
+                console.log("30秒経ってサーバーからタイムアウトが返ってきたので一度コネクションを貼り直す");
+            }
+        } catch (e) {
+            console.error("通信エラー");
+            statusDiv.textContent = "通信エラー, 再試行している";
+            await new Promise(resolve => setTimeout(resolve, 5000));
+        } finally {
+            subscribe(); // 成功しても失敗しても、タイムアウトしてもイベント受信しても貼り直し
+        }
+    }
+
+    async function sendMessage() {
+        const userIn = document.getElementById("username");
+        const msgIn = document.getElementById("message");
+
+        if (!msgIn.value) return;
+
+        const payload = { user: userIn.value, text: msgIn.value };
+        msgIn.value = "";
+
+        try {
+            await fetch("/api/send", {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify(payload),
+            });
+        } catch (e) {
+            alert(`送信に失敗したよ: ${e}`);
+        }
+    }
+
+    // このページを読み込んだら、ずっとlong pollingをし続ける厄介者
+    subscribe(); 
+    </script>
+</body>
+</html>

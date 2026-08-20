@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>SFU-like Multi Audio</title>
+    <style>
+        body { font-family: sans-serif; max-width: 860px; margin: 20px auto; padding: 0 12px; }
+        .panel { border: 1px solid #ddd; border-radius: 8px; background: #fafafa; padding: 12px; margin-bottom: 12px; }
+        .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .status { font-style: italic; color: #444; }
+        #log { height: 200px; overflow-y: auto; border: 1px dashed #ccc; padding: 8px; background: #fff; font-size: 12px; }
+        .log-line { margin-bottom: 4px; }
+        input { padding: 6px; }
+        button { padding: 8px 10px; cursor: pointer; }
+        .tone { color: #0057a8; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <h2>PoC: SFU-like Multi Audio Room</h2>
+
+    <div class="panel">
+        <div class="row">
+            <label>Room:</label>
+            <input id="room-id" value="demo-room" />
+            <label>Name:</label>
+            <input id="user-name" value="anon" />
+            <button id="join-btn">1. 参加する</button>
+            <button id="start-btn" disabled>2. 音声送信を開始</button>
+            <button id="mute-btn" disabled>ミュート</button>
+            <button id="leave-btn" disabled>退出</button>
+        </div>
+        <div id="status" class="status">未接続</div>
+    </div>
+
+    <div class="panel">
+        <div><span class="tone">構成メモ:</span> 端末同士のP2Pは張らず、全端末がサーバー1点へ接続する。</div>
+        <div>この fork は SFU の「中心中継」構成を理解するPoCで、音声文字起こしの追加先もサーバー側になる。</div>
+        <div>※ 実運用SFU(WebRTC/UDP転送)そのものではなく、PoCとして WebSocket(TCP) で音声チャンク中継している。</div>
+        <div id="participants-text">Participants: 0</div>
+    </div>
+
+    <div class="panel">
+        <div class="tone">デバッグログ</div>
+        <div id="log"></div>
+    </div>
+
+    <script>
+        const roomInput = document.getElementById("room-id");
+        const userNameInput = document.getElementById("user-name");
+        const joinBtn = document.getElementById("join-btn");
+        const startBtn = document.getElementById("start-btn");
+        const muteBtn = document.getElementById("mute-btn");
+        const leaveBtn = document.getElementById("leave-btn");
+        const statusDiv = document.getElementById("status");
+        const participantsText = document.getElementById("participants-text");
+        const logDiv = document.getElementById("log");
+
+        let socket = null;
+        let joinedRoomId = null;
+        const userId = crypto.randomUUID();
+        let isMuted = false;
+
+        // 送信側の音声処理
+        let inputStream = null;
+        let inputAudioContext = null;
+        let scriptProcessor = null;
+        let micSource = null;
+
+        // 再生側の音声処理
+        let outputAudioContext = null;
+        const nextPlayTimeByUser = new Map();
+
+        function log(message) {
+            const div = document.createElement("div");
+            div.className = "log-line";
+            div.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+            logDiv.appendChild(div);
+            logDiv.scrollTop = logDiv.scrollHeight;
+            console.log(message);
+        }
+
+        function setStatus(text, color = "#444") {
+            statusDiv.textContent = text;
+            statusDiv.style.color = color;
+        }
+
+        function updateParticipants(count) {
+            participantsText.textContent = `Participants: ${count}`;
+        }
+
+        function int16ToBase64(int16Array) {
+            const bytes = new Uint8Array(int16Array.buffer);
+            let binary = "";
+            for (let i = 0; i < bytes.length; i++) {
+                binary += String.fromCharCode(bytes[i]);
+            }
+            return btoa(binary);
+        }
+
+        function base64ToInt16(base64) {
+            const binary = atob(base64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+            }
+            return new Int16Array(bytes.buffer);
+        }
+
+        // PCM float(-1..1) を Int16(-32768..32767) へ落とす。
+        // PoCとして帯域削減目的で 16bit 化。
+        function float32ToInt16(float32Array) {
+            const out = new Int16Array(float32Array.length);
+            for (let i = 0; i < float32Array.length; i++) {
+                const s = Math.max(-1, Math.min(1, float32Array[i]));
+                out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+            }
+            return out;
+        }
+
+        function int16ToFloat32(int16Array) {
+            const out = new Float32Array(int16Array.length);
+            for (let i = 0; i < int16Array.length; i++) {
+                out[i] = int16Array[i] / 0x8000;
+            }
+            return out;
+        }
+
+        function ensureOutputAudioContext() {
+            if (!outputAudioContext) {
+                outputAudioContext = new AudioContext({ sampleRate: 48000 });
+            }
+            if (outputAudioContext.state === "suspended") {
+                outputAudioContext.resume();
+            }
+            return outputAudioContext;
+        }
+
+        // 受信したチャンクを「話者ごとに」少し先へスケジューリングして再生。
+        // 到着ジッターを完全には吸収しないが、PoCとして連続再生感を作る。
+        function playRemoteChunk(fromUserId, sampleRate, payloadBase64) {
+            const ctx = ensureOutputAudioContext();
+            const int16 = base64ToInt16(payloadBase64);
+            const float32 = int16ToFloat32(int16);
+
+            const buffer = ctx.createBuffer(1, float32.length, sampleRate || 48000);
+            buffer.copyToChannel(float32, 0);
+
+            const source = ctx.createBufferSource();
+            source.buffer = buffer;
+            source.connect(ctx.destination);
+
+            const now = ctx.currentTime;
+            const prev = nextPlayTimeByUser.get(fromUserId) || now;
+            const startAt = Math.max(now + 0.02, prev);
+            source.start(startAt);
+            nextPlayTimeByUser.set(fromUserId, startAt + buffer.duration);
+        }
+
+        function connectSocket() {
+            if (socket && socket.readyState === WebSocket.OPEN) return;
+            const wsScheme = window.location.protocol === "https:" ? "wss" : "ws";
+            const wsUrl = `${wsScheme}://${window.location.host}/ws-sfu-room`;
+            socket = new WebSocket(wsUrl);
+
+            socket.onopen = () => {
+                log("サーバー接続完了");
+                setStatus("🟢 サーバー接続OK。ルーム参加できます。", "#0a67c2");
+                joinBtn.disabled = false;
+            };
+
+            socket.onerror = (e) => {
+                log("WebSocket エラー");
+                console.error(e);
+                setStatus("🟥 WebSocketエラー", "red");
+            };
+
+            socket.onclose = () => {
+                log("サーバー接続が閉じました");
+                setStatus("切断されました", "red");
+                joinBtn.disabled = true;
+                startBtn.disabled = true;
+                muteBtn.disabled = true;
+                leaveBtn.disabled = true;
+            };
+
+            socket.onmessage = (event) => {
+                const msg = JSON.parse(event.data);
+
+                if (msg.type === "join-ack") {
+                    updateParticipants(msg.participants || 0);
+                    setStatus(`🟢 ルーム参加済み: ${msg.roomId}`, "green");
+                    startBtn.disabled = false;
+                    leaveBtn.disabled = false;
+                    log(`join ack: participants=${msg.participants}`);
+                    return;
+                }
+
+                if (msg.type === "participant-joined") {
+                    updateParticipants(msg.participants || 0);
+                    log(`${msg.userName} が参加`);
+                    return;
+                }
+
+                if (msg.type === "participant-left") {
+                    updateParticipants(msg.participants || 0);
+                    log(`${msg.userName} が退出`);
+                    return;
+                }
+
+                if (msg.type === "audio-chunk") {
+                    // 自分の声はすでにローカルで聞こえるので再生しない。
+                    if (msg.fromUserId === userId) return;
+                    playRemoteChunk(msg.fromUserId, msg.sampleRate, msg.payloadBase64);
+                    return;
+                }
+
+                if (msg.type === "error") {
+                    log(`server error: ${msg.message}`);
+                }
+            };
+        }
+
+        async function joinRoom() {
+            if (!socket || socket.readyState !== WebSocket.OPEN) {
+                alert("サーバーに接続できていません");
+                return;
+            }
+
+            const roomId = (roomInput.value || "").trim();
+            const userName = (userNameInput.value || "anon").trim();
+            if (!roomId) {
+                alert("roomを入力してください");
+                return;
+            }
+
+            socket.send(
+                JSON.stringify({
+                    type: "join",
+                    roomId,
+                    userId,
+                    userName,
+                }),
+            );
+            joinedRoomId = roomId;
+        }
+
+        async function startAudioSend() {
+            if (!socket || socket.readyState !== WebSocket.OPEN || !joinedRoomId) {
+                alert("先にルーム参加してください");
+                return;
+            }
+
+            if (inputStream) return;
+
+            inputStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true,
+                },
+                video: false,
+            });
+
+            inputAudioContext = new AudioContext({ sampleRate: 48000 });
+            if (inputAudioContext.state === "suspended") {
+                await inputAudioContext.resume();
+            }
+
+            micSource = inputAudioContext.createMediaStreamSource(inputStream);
+
+            // ScriptProcessor は legacy だが、PoCとして構造理解しやすい。
+            // 本番実装は AudioWorklet に寄せるほうがよい。
+            scriptProcessor = inputAudioContext.createScriptProcessor(2048, 1, 1);
+            micSource.connect(scriptProcessor);
+            scriptProcessor.connect(inputAudioContext.destination);
+
+            scriptProcessor.onaudioprocess = (event) => {
+                if (isMuted) return;
+                if (!socket || socket.readyState !== WebSocket.OPEN) return;
+
+                const input = event.inputBuffer.getChannelData(0);
+                const pcm16 = float32ToInt16(input);
+                const payloadBase64 = int16ToBase64(pcm16);
+
+                socket.send(
+                    JSON.stringify({
+                        type: "audio-chunk",
+                        sampleRate: inputAudioContext.sampleRate,
+                        payloadBase64,
+                    }),
+                );
+            };
+
+            startBtn.disabled = true;
+            muteBtn.disabled = false;
+            setStatus("🎤 音声送信中", "green");
+            log("音声送信を開始");
+        }
+
+        function toggleMute() {
+            isMuted = !isMuted;
+            muteBtn.textContent = isMuted ? "ミュート解除" : "ミュート";
+            log(isMuted ? "ミュートON" : "ミュートOFF");
+        }
+
+        function stopAudioPipeline() {
+            if (scriptProcessor) {
+                scriptProcessor.disconnect();
+                scriptProcessor.onaudioprocess = null;
+                scriptProcessor = null;
+            }
+            if (micSource) {
+                micSource.disconnect();
+                micSource = null;
+            }
+            if (inputStream) {
+                for (const t of inputStream.getTracks()) t.stop();
+                inputStream = null;
+            }
+            if (inputAudioContext) {
+                inputAudioContext.close();
+                inputAudioContext = null;
+            }
+        }
+
+        function leaveRoom() {
+            stopAudioPipeline();
+
+            if (socket && socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: "leave" }));
+            }
+
+            joinedRoomId = null;
+            isMuted = false;
+            startBtn.disabled = false;
+            muteBtn.disabled = true;
+            leaveBtn.disabled = true;
+            muteBtn.textContent = "ミュート";
+            updateParticipants(0);
+            setStatus("退出しました", "#444");
+            log("ルーム退出");
+        }
+
+        joinBtn.addEventListener("click", joinRoom);
+        startBtn.addEventListener("click", startAudioSend);
+        muteBtn.addEventListener("click", toggleMute);
+        leaveBtn.addEventListener("click", leaveRoom);
+
+        window.addEventListener("beforeunload", () => {
+            try {
+                leaveRoom();
+            } catch {}
+            if (socket && socket.readyState === WebSocket.OPEN) {
+                socket.close();
+            }
+            if (outputAudioContext && outputAudioContext.state !== "closed") {
+                outputAudioContext.close();
+            }
+        });
+
+        connectSocket();
+    </script>
+</body>
+</html>

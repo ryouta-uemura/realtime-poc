@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Gemini Stream Sandbox</title>
+    <style>
+        body { font-family: sans-serif; background: #121212; color: #e0e0e0; padding: 20px; }
+        #console-log { background: #000; color: #00ff00; padding: 15px; font-family: monospace; border-radius: 5px; min-height: 200px; white-space: pre-wrap; }
+    </style>
+</head>
+<body>
+    <h1>Gemini方式 ストリーミングの裏側</h1>
+    <button id="start-btn">ストリーム開始</button>
+    
+    <h3>ブラウザがリアルタイムに受信している「生のデータ」:</h3>
+    <div id="console-log"></div>
+
+    <script>
+        // ボタンを押したら開始
+        document.getElementById('start-btn').addEventListener('click', async () => {
+            const logDiv = document.getElementById('console-log');
+            logDiv.innerText = ''; // クリア
+
+            const response = await fetch("/api/stream");
+            // 🔥🔥🔥streamingを処理する一般的なクライアント
+            // response.jsonとかresponse.textとかが一般的なやり方
+            const reader = response.body.getReader(); // サーバーがから届いたReadble streamを読む
+            const decoder = new TextDecoder();
+
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) {
+                    logDiv.innerText += "\n---- [DONE] -----";
+                    break;
+                }
+                const chunkText = decoder.decode(value);
+                logDiv.innerText += chunkText;   
+            }
+        });
+    </script>
+</body>
+</html>

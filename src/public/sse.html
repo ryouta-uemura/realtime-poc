@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Server-sent Events</title>
+    <style>
+        body { font-family: sans-serif; max-width: 600px; margin: 20px auto; padding: 0 10px; }
+        #chat-box { border: 1px solid #ccc; height: 300px; overflow-y: scroll; padding: 10px; margin-bottom: 10px; background: #f9f9f9; }
+        .msg { margin-bottom: 8px; }
+        .msg .user { font-weight: bold; color: #333; }
+        .msg .time { font-size: 0.8em; color: #999; margin-left: 8px; }
+        .status { color: orange; font-style: italic; font-size: 0.9em; }
+    </style>
+</head>
+<body>
+    <h2>PoC: Server-sent Events</h2>
+    <div id="chat-box"></div>
+
+    <div style="margin-bottom: 10px;">
+        <input type="text" id="username" placeholder="name" style="width: 20%;">
+        <input type="text" id="message" placeholder="message..." style="width: 60%;">
+        <button onclick="sendMessage()" >Submit</button>
+    </div>
+
+    <div id="status" class="status">Conncting...</div>
+
+    <script>
+        const chatBox = document.getElementById("chat-box");
+        const statusDiv = document.getElementById("status");
+
+        function appendMessage(msg) {
+            const div = document.createElement("div");
+            div.className = "msg";
+            const time = new Date(msg.timestamp).toLocaleTimeString();
+            div.innerHTML = `<span class="user">${msg.user}:</span> <span>${msg.text}</span> <span class="time">${time}</span>`;
+            chatBox.appendChild(div);
+            chatBox.scrollTop = chatBox.scrollHeight; // 最下部へ移動
+        }
+
+        // このページを読み込んだら、SSE接続を試みるよ
+        // 🔥🔥🔥 All you need is EventSource (ありがとうブラウザ) 🔥🔥🔥
+        const eventSource = new EventSource("/api/stream");
+        // このGETリクエストは、HTTP headerとして, accept: text/streamを持つはずだぞ
+        // でもそんなこと抽象化しちゃうから、お構いなし
+        // ⚠️⚠️⚠️ブラウザ内で, 6個までの接続に限定されているらしい、実験してみよう🧪🧪🧪
+
+        eventSource.onopen = () => {
+            statusDiv.textContent = "🟢 やったぜ、SSEの準備が完了";
+        }
+        eventSource.onerror = (e) => {
+            console.error("SSE error what happend?", e);
+            statusDiv.textContent = "🟥 接続が切れちゃった、自動再接続を試みる(eventSourceオブジェクト君が勝手にね)"
+            // ブラウザのEventSourceの機能として、勝手に再起動しようとする
+            // retryというフィールドをサーバーが指定できたはず、その時間を待ってからreconnect
+            // この挙動を終わらせたかったら, eventSource.close()を呼ぶ 
+            // 通常StreamingなどではDONEイベントなどを受け取って終了へ
+        }
+
+        // サーバーから来るイベントにリスナ = コールバックを登録
+        // サーバーからsentの最新のmsgをUIに表示する!
+        eventSource.addEventListener("chat-message", (event) => {
+            const msg = JSON.parse(event.data);
+            appendMessage(msg);
+        });
+
+        async function sendMessage() {
+            const userIn = document.getElementById("username");
+            const msgIn = document.getElementById("message");
+
+            if (!msgIn.value) return;
+
+            const payload = { user: userIn.value, text: msgIn.value };
+            msgIn.value = "";
+
+            try {
+                await fetch("/api/send", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify(payload),
+                });
+            } catch (e) {
+                alert(`送信に失敗したよ: ${e}`);
+            }
+        }
+    </script>
+</body>
+</html>

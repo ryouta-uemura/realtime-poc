@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>WebRTC Audio Call</title>
+    <style>
+        body { font-family: sans-serif; max-width: 760px; margin: 20px auto; padding: 0 12px; }
+        .panel { border: 1px solid #ddd; background: #fafafa; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+        .status { font-style: italic; color: #444; margin-top: 8px; }
+        .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+        button { padding: 8px 10px; cursor: pointer; }
+        #debug-log { height: 170px; overflow-y: auto; border: 1px dashed #ccc; padding: 8px; background: #fff; font-size: 12px; }
+        .log-line { margin-bottom: 4px; }
+        .tone { font-weight: bold; color: #0057a8; }
+    </style>
+</head>
+<body>
+    <h2>PoC: WebRTC Audio Call (1対1)</h2>
+
+    <div class="panel">
+        <div class="row">
+            <button id="prepare-btn">1. マイク利用を準備する</button>
+            <button id="call-btn" disabled>2. 発信する（どちらか片方）</button>
+            <button id="mute-btn" disabled>ミュート</button>
+            <button id="hangup-btn" disabled>切断</button>
+        </div>
+        <div id="status" class="status">シグナリング接続を準備中...</div>
+    </div>
+
+    <div class="panel">
+        <div><span class="tone">接続メモ:</span> このページを2タブ開き、両方で「マイク利用を準備」→ 片方だけ「発信する」。</div>
+        <div>音声は WebRTC(P2P) で流れ、サーバーは offer/answer/candidate の中継のみ。</div>
+    </div>
+
+    <div class="panel">
+        <div class="tone">デバッグログ</div>
+        <div id="debug-log"></div>
+    </div>
+
+    <!-- 自分のマイクの再生を避けるため local は muted。 -->
+    <audio id="local-audio" autoplay playsinline muted></audio>
+    <!-- 相手の音声再生先。 -->
+    <audio id="remote-audio" autoplay playsinline></audio>
+
+    <script>
+        // ==========================
+        // UI 参照
+        // ==========================
+        const prepareBtn = document.getElementById("prepare-btn");
+        const callBtn = document.getElementById("call-btn");
+        const muteBtn = document.getElementById("mute-btn");
+        const hangupBtn = document.getElementById("hangup-btn");
+        const statusDiv = document.getElementById("status");
+        const debugLogDiv = document.getElementById("debug-log");
+        const localAudio = document.getElementById("local-audio");
+        const remoteAudio = document.getElementById("remote-audio");
+
+        // ==========================
+        // WebRTC + signaling 状態
+        // ==========================
+        let signalingSocket = null;
+        let peerConnection = null;
+        let localStream = null;
+        let remoteStream = null;
+        let isMuted = false;
+
+        // STUN/TURN 設定:
+        // 既存 webrtc.html と同様、PoC として公開STUN + TURN を利用。
+        const rtcConfig = {
+            iceServers: [
+                { urls: "stun:stun.l.google.com:19302" },
+                { urls: "stun:stun1.l.google.com:19302" },
+                {
+                    urls: "turn:jp.relay.metered.ca:80",
+                    username: "__TURN_USERNAME__",
+                    credential: "__TURN_CREDENTIAL__",
+                },
+                {
+                    urls: "turn:jp.relay.metered.ca:80?transport=tcp",
+                    username: "__TURN_USERNAME__",
+                    credential: "__TURN_CREDENTIAL__",
+                },
+                {
+                    urls: "turn:jp.relay.metered.ca:443",
+                    username: "__TURN_USERNAME__",
+                    credential: "__TURN_CREDENTIAL__",
+                },
+                {
+                    urls: "turns:jp.relay.metered.ca:443?transport=tcp",
+                    username: "__TURN_USERNAME__",
+                    credential: "__TURN_CREDENTIAL__",
+                },
+            ],
+        };
+
+        function log(message) {
+            const div = document.createElement("div");
+            div.className = "log-line";
+            div.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+            debugLogDiv.appendChild(div);
+            debugLogDiv.scrollTop = debugLogDiv.scrollHeight;
+            console.log(message);
+        }
+
+        function setStatus(text, color = "#444") {
+            statusDiv.textContent = text;
+            statusDiv.style.color = color;
+        }
+
+        // ==========================
+        // シグナリング接続
+        // ==========================
+        function initSignaling() {
+            // HTTPS ページからは mixed content を避けるため WSS が必須。
+            // HTTP で開いた場合だけ WS にフォールバックする。
+            const wsScheme = window.location.protocol === "https:" ? "wss" : "ws";
+            const wsUrl = `${wsScheme}://${window.location.host}/ws-signaling`;
+            signalingSocket = new WebSocket(wsUrl);
+
+            signalingSocket.onopen = () => {
+                log("シグナリングサーバー接続完了");
+                setStatus("🟢 シグナリング接続OK。次はマイクを準備してください。", "#0a67c2");
+                prepareBtn.disabled = false;
+            };
+
+            signalingSocket.onerror = (e) => {
+                log("シグナリング接続でエラー");
+                console.error(e);
+                setStatus("🟥 シグナリング接続でエラーが発生しました。", "red");
+            };
+
+            signalingSocket.onclose = () => {
+                log("シグナリング接続が閉じました");
+            };
+
+            // ここが offer / answer / candidate の受信口
+            signalingSocket.onmessage = async (event) => {
+                const signal = JSON.parse(event.data);
+                log(`シグナル受信: ${signal.type}`);
+
+                if (!peerConnection) {
+                    setupPeerConnection();
+                }
+
+                // offer を受け取った側は「着信側」。
+                // 自分の localDescription(answer) を作って返す。
+                if (signal.type === "offer") {
+                    await ensureLocalAudioReady();
+                    await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+                    const answer = await peerConnection.createAnswer();
+                    await peerConnection.setLocalDescription(answer);
+                    signalingSocket.send(JSON.stringify({ type: "answer", sdp: answer }));
+                    setStatus("📞 着信を受理して Answer を返しました。接続確立中...", "#0a67c2");
+                }
+
+                // answer は発信側が受け取る。
+                // これで offer/answer の往復が成立し、ICE で経路確定へ進む。
+                if (signal.type === "answer") {
+                    await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+                    setStatus("Answer受信。P2P接続を確立中...", "#0a67c2");
+                }
+
+                // candidate は「通信経路候補」。
+                // 接続中に複数回届くのが普通で、届くたびに追加していく。
+                if (signal.type === "candidate" && signal.candidate) {
+                    await peerConnection.addIceCandidate(new RTCIceCandidate(signal.candidate));
+                }
+            };
+        }
+
+        // ==========================
+        // メディア準備
+        // ==========================
+        async function ensureLocalAudioReady() {
+            if (localStream) return;
+
+            // 音声会話版なので video は false, audio は true。
+            localStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true,
+                },
+                video: false,
+            });
+
+            localAudio.srcObject = localStream;
+            log("ローカル音声ストリームを取得");
+            setStatus("🎤 マイク準備完了。発信可能です。", "green");
+            callBtn.disabled = false;
+        }
+
+        // ==========================
+        // PeerConnection 構築
+        // ==========================
+        function setupPeerConnection() {
+            if (peerConnection) return;
+
+            peerConnection = new RTCPeerConnection(rtcConfig);
+            remoteStream = new MediaStream();
+            remoteAudio.srcObject = remoteStream;
+
+            // local の各音声トラックをコネクションに載せる。
+            // addTrack を呼んだ時点で「この通話にこのマイクを使う」が宣言される。
+            if (localStream) {
+                for (const track of localStream.getTracks()) {
+                    peerConnection.addTrack(track, localStream);
+                }
+            }
+
+            // ICE candidate 発生時に相手へ通知。
+            // ここで candidate を交換しないと接続経路が見つからない。
+            peerConnection.onicecandidate = (event) => {
+                if (!event.candidate) return;
+                signalingSocket.send(JSON.stringify({ type: "candidate", candidate: event.candidate }));
+            };
+
+            // 相手の音声トラック受信時:
+            // event.streams[0] から一括でも取れるが、PoC では track 単位で append。
+            peerConnection.ontrack = (event) => {
+                log(`相手トラック受信: kind=${event.track.kind}`);
+                remoteStream.addTrack(event.track);
+                setStatus("🟢 音声通話が接続されました。", "green");
+                muteBtn.disabled = false;
+                hangupBtn.disabled = false;
+            };
+
+            peerConnection.onconnectionstatechange = () => {
+                const s = peerConnection.connectionState;
+                log(`connectionState: ${s}`);
+                if (s === "failed") {
+                    setStatus("🟥 接続に失敗しました。切断して再試行してください。", "red");
+                }
+                if (s === "disconnected" || s === "closed") {
+                    setStatus("🟥 通話が切断されました。", "red");
+                }
+            };
+
+            peerConnection.oniceconnectionstatechange = () => {
+                log(`iceConnectionState: ${peerConnection.iceConnectionState}`);
+            };
+        }
+
+        // ==========================
+        // 発信 / ミュート / 切断
+        // ==========================
+        async function startCall() {
+            await ensureLocalAudioReady();
+            setupPeerConnection();
+
+            // 発信側が offer を作る。
+            // これを signaling で送ることで、相手は answer を返せる。
+            const offer = await peerConnection.createOffer();
+            await peerConnection.setLocalDescription(offer);
+            signalingSocket.send(JSON.stringify({ type: "offer", sdp: offer }));
+
+            setStatus("📡 Offer送信済み。相手の応答待ち...", "#0a67c2");
+            callBtn.disabled = true;
+            hangupBtn.disabled = false;
+        }
+
+        function toggleMute() {
+            if (!localStream) return;
+            isMuted = !isMuted;
+            for (const track of localStream.getAudioTracks()) {
+                track.enabled = !isMuted;
+            }
+            muteBtn.textContent = isMuted ? "ミュート解除" : "ミュート";
+            log(isMuted ? "ローカルマイクをミュート" : "ローカルマイクを再開");
+        }
+
+        function hangup() {
+            // まず送受信トラック停止。
+            if (localStream) {
+                for (const track of localStream.getTracks()) {
+                    track.stop();
+                }
+                localStream = null;
+                localAudio.srcObject = null;
+            }
+
+            // PeerConnection クローズ。
+            if (peerConnection) {
+                peerConnection.close();
+                peerConnection = null;
+            }
+
+            // リモート再生解除。
+            if (remoteStream) {
+                for (const track of remoteStream.getTracks()) {
+                    track.stop();
+                }
+                remoteStream = null;
+                remoteAudio.srcObject = null;
+            }
+
+            // UI を初期状態へ。
+            isMuted = false;
+            muteBtn.textContent = "ミュート";
+            callBtn.disabled = true;
+            muteBtn.disabled = true;
+            hangupBtn.disabled = true;
+
+            setStatus("通話を切断しました。必要ならマイク準備からやり直してください。", "#444");
+            log("通話を切断");
+        }
+
+        // ==========================
+        // イベントバインド
+        // ==========================
+        prepareBtn.addEventListener("click", async () => {
+            try {
+                await ensureLocalAudioReady();
+            } catch (err) {
+                log("マイク取得に失敗");
+                console.error(err);
+                setStatus("🟥 マイク取得に失敗しました。ブラウザの権限設定を確認してください。", "red");
+            }
+        });
+
+        callBtn.addEventListener("click", async () => {
+            try {
+                await startCall();
+            } catch (err) {
+                log("発信処理に失敗");
+                console.error(err);
+                setStatus("🟥 発信に失敗しました。", "red");
+            }
+        });
+
+        muteBtn.addEventListener("click", toggleMute);
+        hangupBtn.addEventListener("click", hangup);
+
+        // ページ離脱時に後始末。
+        window.addEventListener("beforeunload", () => {
+            if (peerConnection || localStream) {
+                hangup();
+            }
+            if (signalingSocket && signalingSocket.readyState === WebSocket.OPEN) {
+                signalingSocket.close();
+            }
+        });
+
+        // 初期化開始。
+        initSignaling();
+    </script>
+</body>
+</html>

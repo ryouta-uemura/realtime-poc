@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>WebRTC</title>
+    <style>
+        body { font-family: sans-serif; max-width: 600px; margin: 20px auto; padding: 0 10px; }
+        #chat-box { border: 1px solid #ccc; height: 300px; overflow-y: scroll; padding: 10px; margin-bottom: 10px; background: #f9f9f9; }
+        .msg { margin-bottom: 8px; }
+        .msg .user { font-weight: bold; color: #333; }
+        .msg .time { font-size: 0.8em; color: #999; margin-left: 8px; }
+        .status { color: orange; font-style: italic; font-size: 0.9em; }
+    </style>
+</head>
+<body>
+    <h2>PoC: WebRTC</h2>
+    <div id="chat-box"></div>
+    
+    <div style="margin-bottom: 15px; background: #eee; padding: 10px; border-radius: 5px;">
+        <button id="connect-btn" onclick="startP2PConnection()" disabled>2. P2P接続を開始する（片方だけ押す）</button>
+    </div>
+
+    <div style="margin-bottom: 10px;">
+        <input type="text" id="username" placeholder="name" style="width: 20%;">
+        <input type="text" id="message" placeholder="message..." style="width: 60%;">
+        <button id="send-btn" onclick="sendMessage()">Submit</button>
+    </div>
+
+    <div id="status" class="status">1. シグナリングサーバーと接続している...</div>
+
+    <div id="connection-type" style="background: #fff; padding: 10px; border: 1px dashed #ccc; margin-bottom: 15px; font-size: 0.9em;">
+        <strong>📊 現在の接続トポロジー:</strong> <span id="stats-text">解析中...</span>
+    </div>
+    <div style="margin-top: 20px;">
+        📝 WebRTCはシグナリングのためのプロトコルを規定していない
+        そのため、いくつか選択肢があるが、websocketが良いのかな？？
+    </div>
+
+
+
+    <div style="margin-top: 20px;">
+        🔬 ネットワークタブで開いても出てこないぞ! TCPじゃないと出ないらしい</br>
+        新しいタブを開き、アドレスバーに <code>chrome://webrtc-internals/</code> をコピー＆ペーストして開く
+    </div>
+
+    <div style="margin-top: 20px;">
+
+    </div>
+
+    <script>
+        const chatBox = document.getElementById("chat-box");
+        const statusDiv = document.getElementById("status");
+        const connectionBtn = document.getElementById('connect-btn');
+        const messageInput = document.getElementById('message');
+        const sendBtn = document.getElementById('send-btn');
+
+        function appendMessage(msg) {
+            const div = document.createElement("div");
+            div.className = "msg";
+            const time = new Date(msg.timestamp).toLocaleTimeString();
+            div.innerHTML = `<span class="user">${msg.user}:</span> <span>${msg.text}</span> <span class="time">${time}</span>`;
+            chatBox.appendChild(div);
+            chatBox.scrollTop = chatBox.scrollHeight; // 最下部へ移動
+        }
+
+
+        // 🔥🔥🔥 プロトコルが違う 🔥🔥🔥
+        let signalingSocket;
+        let peerConnection;
+        let dataChannel; // ここがP2Pの土管
+
+        // STUNサーバーの場所を設定する (PoCなのでGoogle様のものを使わせていただく)
+        const rtcConfig = {
+            // iceTransportPolicy: "relay", // ⚠️⚠️⚠️これをやるとTURN経由だけになるよ → tab2tabで確認済み
+            iceServers: [
+                { urls: "stun:stun.l.google.com:19302"},
+                { urls: "stun:stun1.l.google.com:19302"},
+                
+                // 2. 直結がダメだった場合、手に入れたTURNサーバー経由（バケツリレー）に自動で切り替える
+                {
+                    urls: "turn:jp.relay.metered.ca:80",
+                    username: "__TURN_USERNAME__",
+                    credential: "__TURN_CREDENTIAL__",
+                },
+                {
+                    urls: "turn:jp.relay.metered.ca:80?transport=tcp",
+                    username: "__TURN_USERNAME__",
+                    credential: "__TURN_CREDENTIAL__",
+                },
+                {
+                    urls: "turn:jp.relay.metered.ca:443",
+                    username: "__TURN_USERNAME__",
+                    credential: "__TURN_CREDENTIAL__",
+                },
+                {
+                    urls: "turns:jp.relay.metered.ca:443?transport=tcp",
+                    username: "__TURN_USERNAME__",
+                    credential: "__TURN_CREDENTIAL__",
+                },
+            ]
+        }
+        
+        // まずはsignalingのため、シグナリングサーバのWeb APIに繋ぐ
+        const wsUrl = `ws://${window.location.host}/ws-signaling`;
+        signalingSocket = new WebSocket(wsUrl);
+        
+        signalingSocket.onopen = () => {
+            statusDiv.textContent = "🟢 1. シグナリングの準備が完了 (P2P接続を開始を押す)";
+            statusDiv.style.color = "blue";
+            connectionBtn.disabled = false;
+        }
+
+        signalingSocket.onerror = (e) => {
+            console.error("WS error!...", e);
+        }
+
+        signalingSocket.onmessage = async (event) => {
+            const signal = JSON.parse(event.data);
+            console.log("シグナル受信:", signal.type);
+
+            if (!peerConnection) setupPeerConnection();
+
+            if (signal.type === "offer") {
+                // 相手のoffer、それを受け付けて,answerする
+                await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+                const answer = await peerConnection.createAnswer();
+                await peerConnection.setLocalDescription(answer);
+
+                signalingSocket.send(JSON.stringify({ type: "answer", sdp: answer}));
+                statusDiv.textContent = "Offer受信, Answerを返信中..."
+            } else if (signal.type === "answer" ) {
+                // offerして, いいよが返ってきたら、それを登録
+                // 🔥🔥🔥🔥🔥❓❓❓localに登録するんじゃないの？offerは相手の設定に対してofferするの？❓❓❓
+                await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+                statusDiv.textContent = "Answer受信 P2P接続を確率中..."
+            } else if (signal.type === "candidate" ) {
+                // 通信経路の候補はいくつかある
+                // 働き者のICE agentは、常に良いものを探し続ける
+                await peerConnection.addIceCandidate(new RTCIceCandidate(signal.candidate));
+            }
+        };
+
+        // これを作ると, Peer Connectionのためのオブジェクトが動き始めるんだと思っている
+        // (websocketからイベントを受信した側も、もしなければ作る)
+        function setupPeerConnection() {
+            peerConnection = new RTCPeerConnection(rtcConfig);
+
+            // 自分の経路のICE candidateを伝える
+            // (確か自分のsetLocalSdp, 相手がsetRemoteSdpみたいなことをする)
+            peerConnection.onicecandidate = (event) => {
+                if (event.candidate) {
+                    signalingSocket.send(JSON.stringify({ type: "candidate", candidate: event.candidate }));
+                }
+            }
+
+            // 重要: 受信側の処理: 相手が作ったDataChannelが回線を通じて届いた時
+            // ‼️‼️‼️(理解できてない！)
+            // でも, setupPeerConnectionを受信側が対応的に実行することと似ている
+            peerConnection.ondatachannel = (event) => {
+                dataChannel = event.channel;
+                bindDataChannelEvents();
+            };
+        }
+
+        // 接続を仕掛ける側の処理 (💡💡💡言われてみれば、どちらかが開始するのか、つまり非対称性があるのか)
+        async function startP2PConnection() {
+            connectionBtn.disabled = true;
+            setupPeerConnection();
+
+            // dataChannelは, WebRTCのデータの流れる経路
+            dataChannel = peerConnection.createDataChannel("chat");
+            bindDataChannelEvents(); // これは何？ → 自作関数だった...
+
+            const offer = await peerConnection.createOffer();
+            await peerConnection.setLocalDescription(offer); // やはり自分のものはlocalへ
+            signalingSocket.send(JSON.stringify({ type:"offer", sdp: offer} ));
+
+            statusDiv.textContent = "相手にp2p接続のOfferを出しました...";
+        }
+
+        // DataChannelとイベントの紐付け, setup
+        function bindDataChannelEvents() {
+            dataChannel.onopen = () => {
+                statusDiv.textContent = "P2P(WebRTC)の接続完了, サーバーを介していない";
+                statusDiv.style.color = "green";
+
+                // dataChannelが立ったので通信状況を監視開始する
+                setInterval(monitorConnectionStats, 2000);
+
+                messageInput.disabled = false;
+                sendBtn.disabled = false;
+                signalingSocket.close(); // シグナリングに使用していたWebSocketを解雇する
+            }
+            // 🔥🔥🔥 P2Pでデータをもらう 🔥🔥🔥
+            dataChannel.onmessage = (event) => {
+                console.log("P2Pで届いたデータ:", event.data);
+                const msg = JSON.parse(event.data);
+                appendMessage(msg);
+            }
+    
+            dataChannel.onclose = () =>{
+                statusDiv.textContent = "🟥 P2P接続が切断された...";
+                statusDiv.style.color = "red";
+                messageInput.disabled = true;
+                sendBtn.disabled = true;
+            }
+        }
+
+        
+        // 🔥🔥🔥 P2Pでデータを送る 🔥🔥🔥
+        async function sendMessage() {
+            const userIn = document.getElementById("username");
+            const msgIn = document.getElementById("message");
+
+            if (!msgIn.value) return;
+
+            const msg = {  id: crypto.randomUUID(), timestamp: Date.now(),
+                user: userIn.value || "Anon", text: msgIn.value };
+                
+                
+            dataChannel.send(JSON.stringify(msg));
+                
+            // 相手に送るだけで自分にサーバから送信されることはないから, 自分でoptimisticに反映しちゃう
+            appendMessage(msg);
+            msgIn.value = "";
+        }
+
+        async function monitorConnectionStats() {
+            if (!peerConnection) return;
+
+            try {
+                const stats = await peerConnection.getStats();
+                let activePair = null;
+                // 現在アクティブになっている候補を探す
+                stats.forEach(report => {
+                    if (report.type === "candidate-pair" && report.nominated && report.state === "succeeded") {
+                        activePair = report;
+                    }
+                });
+
+                if (!activePair) {
+                    console.log("active pairが見つからなかった")
+                    return;
+                };
+                const localCandidate = stats.get(activePair.localCandidateId);
+                const remoteCandidate = stats.get(activePair.remoteCandidateId);
+
+                if (localCandidate && remoteCandidate){
+                    const localType = localCandidate.candidateType; // host , srflx, relay
+                    const remoteType = remoteCandidate.candidateType;
+                    const protocol = activePair.protocol ? activePair.protocol.toUpperCase() : "UDP";
+
+                    let modeLabel = "不明";
+                    let color = "gray";
+
+                    if (localType === "relay" || remoteType === "relay") {
+                        modeLabel = "💰💰💰 TURNサーバーを経由中... 💰💰💰"
+                        color = "orange";
+                    } else if (localType === "srflx" || remoteType === "srflx") {
+                        modeLabel = "STUN経由でP2Pを確立";
+                        color = "green";
+                    } else if (localType === "host" && remoteType === "host") {
+                        modeLabel = "ローカルネットワーク直通で特急🚄🚄🚄";
+                        color = "blue";
+                    }
+
+                    document.getElementById("connection-type").style.display = "block";
+                    document.getElementById("stats-text").innerHTML = `
+                        <span style="color: ${color}; font-weight: bold;">${modeLabel}</span><br>
+                        <span style="font-size: 0.85em; color: #666;">
+                            [プロトコル] ${protocol} <br>
+                            [Local Candidate] ${localType} (${localCandidate.ip}:${localCandidate.port}) <br>
+                            [Remote Candidate] ${remoteType} (${remoteCandidate.ip}:${remoteCandidate.port})
+                        </span>
+                    `
+                }
+
+            }catch (e) {
+                console.error("statsの取得に失敗した")
+            }
+        }
+    </script>
+</body>
+</html>

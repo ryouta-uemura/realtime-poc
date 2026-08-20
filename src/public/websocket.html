@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>WebSocket</title>
+    <style>
+        body { font-family: sans-serif; max-width: 600px; margin: 20px auto; padding: 0 10px; }
+        #chat-box { border: 1px solid #ccc; height: 300px; overflow-y: scroll; padding: 10px; margin-bottom: 10px; background: #f9f9f9; }
+        .msg { margin-bottom: 8px; }
+        .msg .user { font-weight: bold; color: #333; }
+        .msg .time { font-size: 0.8em; color: #999; margin-left: 8px; }
+        .status { color: orange; font-style: italic; font-size: 0.9em; }
+    </style>
+</head>
+<body>
+    <h2>PoC: WebSocket</h2>
+    <div id="chat-box"></div>
+
+    <div style="margin-bottom: 10px;">
+        <input type="text" id="username" placeholder="name" style="width: 20%;">
+        <input type="text" id="message" placeholder="message..." style="width: 60%;">
+        <button id="send-btn" onclick="sendMessage()">Submit</button>
+    </div>
+
+    <div id="status" class="status">Conncting...</div>
+
+    <div style="margin-top: 20px;">
+        📝 ネットワークログを見ると, WSプロトコルで接続していることが分かる
+        Websocketに限らないが, HTTPにはUpgradeというものがあり、これをサーバーが承認する印として101 status code(Swiching Protocols)が返ってくる
+        (変なportを使っても許可されないことがあるので、80とか443を使わせてもらってUpgradeの交渉をする)
+        <a href="https://ja.wikipedia.org/wiki/WebSocket">Wikipedia</a>
+    </div>
+
+    <div>
+        🔬 ネットワークタブで開いてみよう
+    </div>
+    <script>
+        const chatBox = document.getElementById("chat-box");
+        const statusDiv = document.getElementById("status");
+
+        function appendMessage(msg) {
+            const div = document.createElement("div");
+            div.className = "msg";
+            const time = new Date(msg.timestamp).toLocaleTimeString();
+            div.innerHTML = `<span class="user">${msg.user}:</span> <span>${msg.text}</span> <span class="time">${time}</span>`;
+            chatBox.appendChild(div);
+            chatBox.scrollTop = chatBox.scrollHeight; // 最下部へ移動
+        }
+
+        
+        // 🔥🔥🔥 プロトコルが違う 🔥🔥🔥
+        const wsUrl = `ws://${window.location.host}/ws`;
+        
+        // このページを読み込んだら、websocket接続を試みるよ
+        const socket = new WebSocket(wsUrl); // websocketをブラウザでやるためのブラウザAPI
+        // このリクエストは、最初はHTTPだと思う
+        // ネットワークタブを見てみよう
+
+        // ⚠️ SSE同様に, websocket.addEventListener("open", の書き方でも動きそう, てかそれJSの常識か、忘れてた😿
+        socket.onopen = () => {
+            statusDiv.textContent = "🟢 Websocket full-duplexの準備が完了";
+        }
+
+        socket.onerror = (e) => {
+            console.error("WS error!...", e);
+        }
+        socket.onclose = () => {
+            statusDiv.textContent = "🟥 WebSocketが切断された(※SSEと違い自動再接続されない, socket.ioとか使うと楽にできるらしい)"
+        };
+
+        socket.onmessage = (event) => {
+            const msg = JSON.parse(event.data); // バイト列で届くのでdeserialize
+            appendMessage(msg);
+        };
+
+        // 🔥🔥🔥 HTTP Postじゃなくて, websocketの上で流す 🔥🔥🔥
+        async function sendMessage() {
+            const userIn = document.getElementById("username");
+            const msgIn = document.getElementById("message");
+
+            if (!msgIn.value) return;
+
+            const payload = { user: userIn.value, text: msgIn.value };
+            msgIn.value = "";
+
+            if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify(payload));
+            } else {
+                alert("Websocketが接続されてないから、送れない...");
+            }
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Pure SSE Sandbox</title>
+    <style>
+        body { font-family: sans-serif; background: #121212; color: #e0e0e0; padding: 20px; }
+        .box { background: #1a1a2e; padding: 15px; border-radius: 5px; min-height: 150px; font-family: monospace; white-space: pre-wrap; border: 1px solid #162447; }
+        button { padding: 10px 20px; font-size: 1rem; cursor: pointer; }
+        .highlight { color: #00ff00; }
+    </style>
+</head>
+<body>
+    <h1>EventSourceを使わない「生SSE」の実装</h1>
+    <button id="connect-btn">SSEストリーム接続</button>
+    
+    <h3>パースされたメッセージ（ユーザー画面）:</h3>
+    <div class="box" id="output">接続を待っています...</div>
+
+    <script>
+        document.getElementById("connect-btn").addEventListener("click", async ()=>{
+            const outputDiv = document.getElementById("output");
+            outputDiv.innerHTML = "通信開始\n";
+
+            const response = await fetch("/api/sse");
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+
+            let buffer = "";
+            while (true) {
+                const { value, done} = await reader.read();
+                if (done) {
+                    outputDiv.innerHTML += "終了した";
+                    break;
+                }
+
+                buffer += decoder.decode(value);
+
+                while (buffer.includes("\n\n")) {
+                    const parts = buffer.split("\n\n");
+                    const currentFrame = parts.shift();
+                    buffer = parts.join("\n\n"); // 1つだけparseして残りはバッファのまま
+                    if (currentFrame.startsWith("data: ")) {
+                        const messageContent = currentFrame.substring(6);
+                        outputDiv.innerHTML += `受信: <span class="highlight">${messageContent}</span>\n`;
+                    }
+                }
+            }
+        });
+    </script>
+</body>

@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package poc;
+
+service StreamPoc {
+    rpc CallUnary (Request) returns (Response);
+    rpc CallServerStream (Request) returns (stream Response);
+    rpc CallClientStream (stream Request) returns (Response);
+    rpc CallBiStream (stream Request) returns (stream Response);
+}
+
+message Request {
+    string message = 1;
+}
+message Response {
+    string message = 2;
+}
